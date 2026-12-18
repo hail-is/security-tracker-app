@@ -11,10 +11,17 @@ from typing import Any, Optional
 import click
 import google.oauth2.credentials
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
 
 DRIVE_SCOPE_WRITE = 'https://www.googleapis.com/auth/drive'
 DRIVE_SCOPE_READ = 'https://www.googleapis.com/auth/drive.readonly'
+
+# gcloud access tokens bill Drive calls to gcloud's own shared client project, whose
+# per-minute quota is consumed by every gcloud user — so rateLimitExceeded can hit us
+# regardless of our own request volume. googleapiclient retries those (and 429/5xx)
+# with randomized exponential backoff: up to ~2**n seconds before the nth retry.
+NUM_RETRIES = 6
 
 
 @dataclass
@@ -77,7 +84,7 @@ def _find_subfolder(service, parent_id, name):
     results = service.files().list(
         q=f"'{parent_id}' in parents and mimeType='application/vnd.google-apps.folder' and name='{escaped}'",
         fields='files(id)'
-    ).execute()
+    ).execute(num_retries=NUM_RETRIES)
     files = results['files']
     return files[0]['id'] if files else None
 
@@ -86,7 +93,7 @@ def _list_files(service, folder_id):
     results = service.files().list(
         q=f"'{folder_id}' in parents and mimeType!='application/vnd.google-apps.folder'",
         fields='files(id, name, mimeType)'
-    ).execute()
+    ).execute(num_retries=NUM_RETRIES)
     return results['files']
 
 
@@ -114,7 +121,7 @@ def _get_year_folders(service, root_id):
     results = service.files().list(
         q=f"'{root_id}' in parents and mimeType='application/vnd.google-apps.folder'",
         fields='files(id, name)'
-    ).execute()
+    ).execute(num_retries=NUM_RETRIES)
     return {f['name']: f['id'] for f in results['files'] if f['name'].isdigit()}
 
 
@@ -187,7 +194,7 @@ def _find_cis_sheet(service, root_id):
     results = service.files().list(
         q=f"'{scans_id}' in parents and mimeType='application/vnd.google-apps.spreadsheet'",
         fields='files(id, name)'
-    ).execute()
+    ).execute(num_retries=NUM_RETRIES)
     files = results['files']
     if not files:
         return None
@@ -202,7 +209,7 @@ def _download_binary(service, file_id, dest: Path):
     dl = MediaIoBaseDownload(buf, request)
     done = False
     while not done:
-        _, done = dl.next_chunk()
+        _, done = dl.next_chunk(num_retries=NUM_RETRIES)
     dest.write_bytes(buf.getvalue())
 
 
@@ -213,17 +220,37 @@ def _export_sheet_xlsx(service, file_id, dest: Path):
     dl = MediaIoBaseDownload(buf, request)
     done = False
     while not done:
-        _, done = dl.next_chunk()
+        _, done = dl.next_chunk(num_retries=NUM_RETRIES)
     dest.write_bytes(buf.getvalue())
 
 
 def _upload_file(service, folder_id, local_path: Path, mime_type: str):
+    # files.create isn't idempotent: if an attempt succeeds but its response is lost,
+    # a blind retry would create a duplicate. Pre-allocating the file ID makes a retry
+    # of an already-applied create fail instead, and we then confirm the file exists.
+    file_id = service.files().generateIds(count=1, space='drive').execute(
+        num_retries=NUM_RETRIES
+    )['ids'][0]
     media = MediaFileUpload(str(local_path), mimetype=mime_type)
-    service.files().create(
-        body={'name': local_path.name, 'parents': [folder_id]},
-        media_body=media,
-        fields='id'
-    ).execute()
+    try:
+        service.files().create(
+            body={'id': file_id, 'name': local_path.name, 'parents': [folder_id]},
+            media_body=media,
+            fields='id'
+        ).execute(num_retries=NUM_RETRIES)
+    except HttpError:
+        if not _file_exists(service, file_id):
+            raise
+
+
+def _file_exists(service, file_id):
+    try:
+        service.files().get(fileId=file_id, fields='id').execute(num_retries=NUM_RETRIES)
+        return True
+    except HttpError as e:
+        if e.resp.status == 404:
+            return False
+        raise
 
 
 def download_scan_inputs(working_dir: Path, drive_folder_id: str) -> tuple[Path, Path, Path, DriveContext]:
@@ -234,7 +261,7 @@ def download_scan_inputs(working_dir: Path, drive_folder_id: str) -> tuple[Path,
     next_m, curr_m, prev_m = _adjacent_months(today)
 
     click.echo('Scanning Google Drive folders...')
-    root_meta = service.files().get(fileId=drive_folder_id, fields='name').execute()
+    root_meta = service.files().get(fileId=drive_folder_id, fields='name').execute(num_retries=NUM_RETRIES)
     root_name = root_meta['name']
     year_folders = _get_year_folders(service, drive_folder_id)
 
