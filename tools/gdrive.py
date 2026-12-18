@@ -11,6 +11,7 @@ from typing import Any, Optional
 import click
 import google.oauth2.credentials
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
 
 DRIVE_SCOPE_WRITE = 'https://www.googleapis.com/auth/drive'
@@ -224,12 +225,32 @@ def _export_sheet_xlsx(service, file_id, dest: Path):
 
 
 def _upload_file(service, folder_id, local_path: Path, mime_type: str):
+    # files.create isn't idempotent: if an attempt succeeds but its response is lost,
+    # a blind retry would create a duplicate. Pre-allocating the file ID makes a retry
+    # of an already-applied create fail instead, and we then confirm the file exists.
+    file_id = service.files().generateIds(count=1, space='drive').execute(
+        num_retries=NUM_RETRIES
+    )['ids'][0]
     media = MediaFileUpload(str(local_path), mimetype=mime_type)
-    service.files().create(
-        body={'name': local_path.name, 'parents': [folder_id]},
-        media_body=media,
-        fields='id'
-    ).execute(num_retries=NUM_RETRIES)
+    try:
+        service.files().create(
+            body={'id': file_id, 'name': local_path.name, 'parents': [folder_id]},
+            media_body=media,
+            fields='id'
+        ).execute(num_retries=NUM_RETRIES)
+    except HttpError:
+        if not _file_exists(service, file_id):
+            raise
+
+
+def _file_exists(service, file_id):
+    try:
+        service.files().get(fileId=file_id, fields='id').execute(num_retries=NUM_RETRIES)
+        return True
+    except HttpError as e:
+        if e.resp.status == 404:
+            return False
+        raise
 
 
 def download_scan_inputs(working_dir: Path, drive_folder_id: str) -> tuple[Path, Path, Path, DriveContext]:
